@@ -1,0 +1,891 @@
+/**
+ * WeChat Article Exporter - Puppeteer-based Scraper
+ * Uses WeChat Official Account Platform backend API (mp.weixin.qq.com)
+ * Based on analysis of wechat-article-exporter repository
+ */
+
+import puppeteer, { Browser, Page, Protocol } from 'puppeteer';
+import * as fs from 'fs';
+import * as path from 'path';
+import * as os from 'os';
+import TurndownService from 'turndown';
+import {
+  AccountInfo,
+  AppMsgEx,
+  AppMsgPublishResponse,
+  Article,
+  ArticleContent,
+  AuthContext,
+  BaseResp,
+  ErrorCode,
+  LoginState,
+  PublishInfo,
+  PublishPage,
+  ScraperOptions,
+  SearchBizResponse,
+  WeChatScraperError,
+  WECHAT_URLS,
+  USER_AGENT,
+  ARTICLE_LIST_PAGE_SIZE,
+  ACCOUNT_LIST_PAGE_SIZE,
+  LOGIN_TIMEOUT_MS,
+  DEFAULT_RATE_LIMIT_DELAY,
+  ITEM_SHOW_TYPE,
+} from './types';
+
+export interface Article {
+    id: string;
+    title: string;
+    author: string;
+    publishDate: string;
+    coverImage: string;
+    url: string;
+    content?: string;
+    digest?: string; // Article summary/description
+}
+
+export interface ScraperOptions {
+    maxArticles?: number;
+    downloadImages?: boolean;
+    imageQuality?: 'high' | 'medium' | 'low';
+    savePath?: string;
+    exportFormat?: 'html' | 'markdown';
+    onProgress?: (current: number, total: number, currentArticle: string) => void;
+}
+
+interface WeChatAPIResponse {
+    general_msg_list?: string;
+    next_offset?: number;
+    can_msg_continue?: number;
+    ret?: number;
+    errmsg?: string;
+}
+
+interface BootstrapResult {
+    baseUrl: URL;
+    data: WeChatAPIResponse;
+    cookies: Record<string, string>;
+}
+
+interface ApiContext {
+    biz: string;
+    appmsg_token: string;
+    pass_ticket: string;
+    uin: string;
+    key: string;
+    wxtoken: string;
+    cookies: Record<string, string>;
+}
+
+export class WeChatScraper {
+    private browser: Browser | null = null;
+    private page: Page | null = null;
+    private options: Required<ScraperOptions>;
+    private readonly maxRetries = 5;
+
+    constructor(options: ScraperOptions = {}) {
+        this.options = {
+            maxArticles: options.maxArticles || 5000,
+            downloadImages: options.downloadImages !== false,
+            imageQuality: options.imageQuality || 'high',
+            savePath: options.savePath || path.join(os.homedir(), 'Downloads', 'WeCapture_Exports'),
+            exportFormat: options.exportFormat || 'markdown',
+            onProgress: options.onProgress || (() => { }),
+        };
+    }
+
+    async initialize() {
+        const chromePath = this.getChromiumPath();
+        this.browser = await puppeteer.launch({
+            headless: true,
+            executablePath: chromePath,
+            args: [
+                '--no-sandbox',
+                '--disable-setuid-sandbox',
+                '--disable-blink-features=AutomationControlled',
+                '--disable-dev-shm-usage',
+                '--disable-web-security',
+                '--disable-features=IsolateOrigins,site-per-process',
+                '--user-agent=Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1'
+            ],
+        });
+        this.page = await this.browser.newPage();
+        await this.applyStealth(this.page);
+        await this.page.setViewport({ width: 390, height: 844, isMobile: true });
+    }
+
+    private async applyStealth(page: Page) {
+        await page.evaluateOnNewDocument(() => {
+            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+            Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
+            Object.defineProperty(navigator, 'languages', { get: () => ['zh-CN', 'zh', 'en'] });
+            (window as any).chrome = { runtime: {} };
+        });
+    }
+
+    private getChromiumPath(): string {
+        const paths = [
+            '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+            '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+            '/usr/bin/google-chrome'
+        ];
+        for (const p of paths) if (fs.existsSync(p)) return p;
+        throw new Error('未找到浏览器');
+    }
+
+    /**
+     * 核心：抓取全量文章列表（主路径：getmsg API，备用：滚动）
+     */
+    async fetchArticleList(url: string): Promise<{ articles: Article[], authorName: string }> {
+        console.log('[Scraper] fetchArticleList called with URL:', url);
+        if (!this.page) await this.initialize();
+
+        const articles: Article[] = [];
+        const seen = new Set<string>();
+        let authorName = '';
+
+        try {
+            // 0) 打开种子文章，拿作者名 & 归一化 URL
+            console.log('[Scraper] Step 0: Loading seed article...');
+            await this.page!.goto(url, { waitUntil: 'networkidle2', timeout: 35000 });
+            const seed = await this.scrapeArticleOnCurrentPage(this.page!.url());
+            if (seed) {
+                authorName = seed.author || authorName;
+                const n = this.normalizeUrl(seed.url);
+                seen.add(n);
+                articles.push(seed);
+                console.log('[Scraper] Seed article extracted:', seed.title, '| Author:', authorName);
+            } else {
+                console.log('[Scraper] WARNING: Failed to extract seed article');
+            }
+
+            // 1) 提取 __biz（多重兆底）
+            console.log('[Scraper] Step 1: Extracting __biz...');
+            const bizId = await this.extractAccountBiz(url);
+            console.log('[Scraper] __biz result:', bizId || 'NULL');
+            if (!bizId) {
+                console.error('[Scraper] FATAL: 未能提取到 __biz，无法分页');
+                return { articles, authorName: authorName || '未知作者' };
+            }
+
+            // 2) 首选：getmsg API 全量分页
+            console.log('[Scraper] Step 2: Fetching via getmsg API...');
+            const apiArticles = await this.fetchAllArticlesViaAPI(bizId, authorName);
+            console.log('[Scraper] API returned', apiArticles.length, 'articles');
+            for (const it of apiArticles) {
+                const n = this.normalizeUrl(it.url);
+                if (!seen.has(n)) {
+                    seen.add(n);
+                    articles.push(it);
+                    this.options.onProgress(articles.length, this.options.maxArticles, it.title);
+                }
+            }
+            console.log('[Scraper] After API dedup, total:', articles.length);
+
+            // 3) 兆底 A：主页滚动抓取（遇到 API 返回少量时补齐）
+            if (articles.length < Math.min(this.options.maxArticles, 30)) {
+                console.log('[Scraper] Step 3: API insufficient, trying scroll fallback...');
+                const domArticles = await this.fetchAllArticlesViaScroll(bizId, authorName);
+                console.log('[Scraper] Scroll returned', domArticles.length, 'articles');
+                for (const it of domArticles) {
+                    const n = this.normalizeUrl(it.url);
+                    if (!seen.has(n)) {
+                        seen.add(n);
+                        articles.push(it);
+                        this.options.onProgress(articles.length, this.options.maxArticles, it.title);
+                    }
+                }
+            }
+
+            // 4) 兆底 B：搜狗微信搜索（当微信 API 和滚动都失败时）
+            if (articles.length < Math.min(this.options.maxArticles, 10) && authorName) {
+                console.log('[Scraper] Step 4: Trying Sogou WeChat search for:', authorName);
+                const sogouArticles = await this.fetchArticlesViaSogou(authorName);
+                console.log('[Scraper] Sogou returned', sogouArticles.length, 'articles');
+                for (const it of sogouArticles) {
+                    const n = this.normalizeUrl(it.url);
+                    if (!seen.has(n)) {
+                        seen.add(n);
+                        it.author = authorName;
+                        articles.push(it);
+                        this.options.onProgress(articles.length, this.options.maxArticles, it.title);
+                    }
+                }
+            }
+
+            console.log('[Scraper] FINAL total articles:', articles.length);
+            return { articles: articles.slice(0, this.options.maxArticles), authorName: authorName || '未知作者' };
+        } catch (e) {
+            console.error('[Scraper Error]', e);
+            return { articles, authorName: authorName || '未知作者' };
+        }
+    }
+
+    // 暴露给 main.ts 的公共方法
+    async scrapeArticle(url: string): Promise<Article | null> {
+        if (!this.page) await this.initialize();
+        try {
+            await this.page!.goto(url, { waitUntil: 'networkidle2', timeout: 30000 });
+            return this.scrapeArticleOnCurrentPage(url);
+        } catch {
+            return null;
+        }
+    }
+
+    private async scrapeArticleOnCurrentPage(url: string): Promise<Article | null> {
+        try {
+            const data = await this.page!.evaluate(() => {
+                const title = document.querySelector('#activity-name')?.textContent?.trim() || '';
+                const author = document.querySelector('#js_name')?.textContent?.trim() || '';
+                const content = document.querySelector('#js_content')?.innerHTML || '';
+                const cover = (document.querySelector('meta[property="og:image"]') as any)?.content || '';
+                const digest = (document.querySelector('meta[name="description"]') as any)?.content || '';
+                return { title, author, content, cover, digest };
+            });
+            return {
+                id: this.generateArticleId(url),
+                title: data.title,
+                author: data.author,
+                publishDate: '',
+                coverImage: data.cover,
+                url,
+                content: data.content,
+                digest: data.digest,
+            };
+        } catch {
+            return null;
+        }
+    }
+
+    async downloadArticles(baseUrl: string, articles: Article[]): Promise<Article[]> {
+        if (!this.page) await this.initialize();
+        const final: Article[] = [];
+        if (!fs.existsSync(this.options.savePath)) fs.mkdirSync(this.options.savePath, { recursive: true });
+
+        for (let i = 0; i < articles.length; i++) {
+            const art = articles[i];
+            this.options.onProgress(i + 1, articles.length, art.title);
+
+            try {
+                await this.page!.goto(art.url, { waitUntil: 'networkidle2', timeout: 30000 });
+                const full = await this.scrapeArticleOnCurrentPage(art.url);
+
+                const turndown = new TurndownService({ headingStyle: 'atx' });
+                const md = `# ${full?.title || art.title}\n\n**Author**: ${full?.author || art.author}\n**Link**: ${art.url}\n\n---\n\n${turndown.turndown(full?.content || '')}`;
+
+                const fileName = `${(full?.title || art.title).replace(/[\\/:*?"<>|]/g, '_')}.md`;
+                fs.writeFileSync(path.join(this.options.savePath, fileName), md);
+                final.push(full || art);
+            } catch { /* ignore single failures */ }
+
+            await this.randomizedDelay(2000, 0.3);
+        }
+        return final;
+    }
+
+    async cleanup() {
+        if (this.browser) await this.browser.close();
+    }
+
+    // ------------------------ 核心：API 抓取 ------------------------
+
+    private async fetchAllArticlesViaAPI(bizId: string, authorName: string): Promise<Article[]> {
+        console.log('[API] fetchAllArticlesViaAPI start, bizId:', bizId);
+        if (!this.page) await this.initialize();
+        // Always load profile first to ensure fresh cookies/tokens
+        const profileUrl = this.buildProfileUrl(bizId);
+        console.log('[API] Loading profile page:', profileUrl);
+        await this.page!.goto(profileUrl, { waitUntil: 'networkidle2', timeout: 30000 });
+
+        const ctx = await this.extractApiContext(bizId);
+        console.log('[API] Extracted context - appmsg_token:', ctx.appmsg_token ? 'YES' : 'NO', '| pass_ticket:', ctx.pass_ticket ? 'YES' : 'NO');
+        if (!ctx.appmsg_token || !ctx.pass_ticket) {
+            // fallback to legacy bootstrap if tokens missing
+            console.log('[API] Tokens missing, trying bootstrap fallback...');
+            const bootstrap = await this.bootstrapGetMsg(bizId);
+            if (!bootstrap) {
+                console.log('[API] Bootstrap failed, returning empty');
+                return [];
+            }
+            ctx.appmsg_token = ctx.appmsg_token || bootstrap.baseUrl.searchParams.get('appmsg_token') || '';
+            ctx.pass_ticket = ctx.pass_ticket || bootstrap.baseUrl.searchParams.get('pass_ticket') || '';
+            ctx.biz = ctx.biz || bizId;
+            ctx.cookies = bootstrap.cookies;
+            console.log('[API] After bootstrap - appmsg_token:', ctx.appmsg_token ? 'YES' : 'NO');
+        }
+
+        const articles: Article[] = [];
+        const seen = new Set<string>();
+        let offset = 0;
+        let attempt = 0;
+
+        while (articles.length < this.options.maxArticles) {
+            console.log('[API] Fetching offset:', offset);
+            const data = await this.fetchGetMsgPage(ctx, offset);
+            if (!data) {
+                console.log('[API] No data returned, breaking');
+                break;
+            }
+            console.log('[API] Response ret:', data.ret, '| can_msg_continue:', data.can_msg_continue, '| next_offset:', data.next_offset);
+            if (this.isRateLimited(data)) {
+                console.log('[API] Rate limited! Attempt:', attempt);
+                if (attempt >= this.maxRetries) break;
+                await this.handleRateLimit(attempt++);
+                continue;
+            }
+
+            const batch = this.parseGeneralMsgList(data, authorName);
+            console.log('[API] Batch parsed:', batch.length, 'articles');
+            for (const it of batch) {
+                const n = this.normalizeUrl(it.url);
+                if (!seen.has(n)) {
+                    seen.add(n);
+                    articles.push(it);
+                }
+            }
+
+            const nextOffset = typeof data.next_offset === 'number' ? data.next_offset : offset + 10;
+            const canContinue = data.can_msg_continue === 1 && nextOffset > offset;
+            console.log('[API] canContinue:', canContinue, '| total so far:', articles.length);
+            if (!canContinue) break;
+            offset = nextOffset;
+            attempt = 0;
+
+            // gentle pacing to avoid bans
+            await this.randomizedDelay(1800, 0.35);
+        }
+
+        console.log('[API] Done, returning', articles.length, 'articles');
+        return articles.slice(0, this.options.maxArticles);
+    }
+
+    private async bootstrapGetMsg(bizId: string): Promise<BootstrapResult | null> {
+        if (!this.page) await this.initialize();
+        const profileUrl = this.buildProfileUrl(bizId);
+
+        // Prepare to catch the first getmsg response triggered by WeChat scripts
+        const responsePromise = this.waitForGetMsg(this.page!, bizId);
+
+        await this.page!.goto(profileUrl, { waitUntil: 'networkidle2', timeout: 30000 });
+        await this.triggerLoadMore();
+
+        const resp = await responsePromise.catch(() => null);
+        if (resp) {
+            const data = this.safeJsonParse<WeChatAPIResponse>(await resp.text());
+            if (data) {
+                const cookies = await this.dumpCookies();
+                return { baseUrl: new URL(resp.url()), data, cookies };
+            }
+        }
+
+        // Fallback: build request manually from tokens in page
+        const tokenInfo = await this.extractTokensFromProfile();
+        if (!tokenInfo.appmsg_token) return null;
+
+        const manual = new URL('https://mp.weixin.qq.com/mp/profile_ext');
+        manual.searchParams.set('action', 'getmsg');
+        manual.searchParams.set('__biz', bizId);
+        manual.searchParams.set('offset', '0');
+        manual.searchParams.set('count', '10');
+        manual.searchParams.set('f', 'json');
+        if (tokenInfo.appmsg_token) manual.searchParams.set('appmsg_token', tokenInfo.appmsg_token);
+        if (tokenInfo.pass_ticket) manual.searchParams.set('pass_ticket', tokenInfo.pass_ticket);
+        if (tokenInfo.uin) manual.searchParams.set('uin', tokenInfo.uin);
+        if (tokenInfo.key) manual.searchParams.set('key', tokenInfo.key);
+
+        const text = await this.fetchJsonViaPage(manual.toString());
+        const data = text ? this.safeJsonParse<WeChatAPIResponse>(text) : null;
+        if (!data) return null;
+
+        return { baseUrl: manual, data, cookies: await this.dumpCookies() };
+    }
+
+    private async waitForGetMsg(page: Page, bizId: string): Promise<HTTPResponse> {
+        return page.waitForResponse(
+            (res) => res.url().includes('mp/profile_ext') && res.url().includes('action=getmsg') && res.url().includes(`__biz=${bizId}`),
+            { timeout: 15000 }
+        );
+    }
+
+    private async triggerLoadMore() {
+        if (!this.page) return;
+        await this.page.evaluate(() => {
+            const fire = () => {
+                try { (window as any).wx?.loadMore?.(); } catch { }
+                try { (window as any).loadMore?.(); } catch { }
+            };
+            fire();
+            window.scrollTo(0, document.body.scrollHeight);
+        });
+        await this.randomizedDelay(1200, 0.4);
+    }
+
+    private async fetchWithRetry(baseUrl: URL, offset: number, cookies: Record<string, string>): Promise<WeChatAPIResponse | null> {
+        let attempt = 0;
+        while (attempt < this.maxRetries) {
+            try {
+                const reqUrl = new URL(baseUrl.toString());
+                reqUrl.searchParams.set('offset', String(offset));
+                const text = await this.fetchJsonViaPage(reqUrl.toString(), cookies);
+                const parsed = text ? this.safeJsonParse<WeChatAPIResponse>(text) : null;
+                if (parsed) return parsed;
+            } catch { /* ignore */ }
+            await this.handleRateLimit(attempt++);
+        }
+        return null;
+    }
+
+    private async fetchGetMsgPage(ctx: ApiContext, offset: number): Promise<WeChatAPIResponse | null> {
+        if (!this.page) return null;
+        const apiUrl = new URL('https://mp.weixin.qq.com/mp/profile_ext');
+        apiUrl.searchParams.set('action', 'getmsg');
+        apiUrl.searchParams.set('__biz', ctx.biz);
+        apiUrl.searchParams.set('offset', String(offset));
+        apiUrl.searchParams.set('count', '10');
+        apiUrl.searchParams.set('is_ok', '1');
+        apiUrl.searchParams.set('scene', '124');
+        apiUrl.searchParams.set('f', 'json');
+        apiUrl.searchParams.set('appmsg_token', ctx.appmsg_token || '');
+        apiUrl.searchParams.set('pass_ticket', ctx.pass_ticket || '');
+        if (ctx.uin) apiUrl.searchParams.set('uin', ctx.uin);
+        if (ctx.key) apiUrl.searchParams.set('key', ctx.key);
+        if (ctx.wxtoken) apiUrl.searchParams.set('wxtoken', ctx.wxtoken);
+        apiUrl.searchParams.set('x5', '0');
+
+        const cookieHeader = Object.entries(ctx.cookies).map(([k, v]) => `${k}=${v}`).join('; ');
+        try {
+            const text = await this.page.evaluate(async (url, ck) => {
+                const res = await fetch(url, {
+                    method: 'GET',
+                    credentials: 'include',
+                    headers: {
+                        'User-Agent': navigator.userAgent,
+                        'Referer': location.href,
+                        'X-Requested-With': 'XMLHttpRequest',
+                        ...(ck ? { 'Cookie': ck } : {}),
+                    },
+                });
+                return await res.text();
+            }, apiUrl.toString(), cookieHeader);
+            return text ? this.safeJsonParse<WeChatAPIResponse>(text) : null;
+        } catch {
+            return null;
+        }
+    }
+
+    private parseGeneralMsgList(data: WeChatAPIResponse, authorName: string): Article[] {
+        const out: Article[] = [];
+        if (!data.general_msg_list) return out;
+        const listData = this.safeJsonParse<{ list: any[] }>(data.general_msg_list);
+        if (!listData?.list) return out;
+
+        for (const item of listData.list) {
+            const comm = item.comm_msg_info;
+            const ext = item.app_msg_ext_info;
+            if (ext) {
+                out.push(this.mapMsgToArticle(comm, ext, authorName));
+                if (Array.isArray(ext.multi_app_msg_item_list)) {
+                    for (const sub of ext.multi_app_msg_item_list) {
+                        out.push(this.mapMsgToArticle(comm, sub, authorName));
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    private mapMsgToArticle(comm: any, ext: any, authorName: string): Article {
+        return {
+            id: ext?.content_url ? this.generateArticleId(ext.content_url) : 'api_' + Math.random().toString(36).slice(2),
+            title: ext?.title || '',
+            author: authorName || ext?.author || '',
+            publishDate: comm?.datetime ? this.formatDate(comm.datetime) : '',
+            coverImage: ext?.cover || '',
+            url: ext?.content_url ? this.normalizeUrl(ext.content_url) : '',
+            digest: ext?.digest || ''
+        };
+    }
+
+    // ------------------------ 备用：滚动抓取 ------------------------
+
+    private async fetchAllArticlesViaScroll(bizId: string, authorName: string): Promise<Article[]> {
+        if (!this.page) await this.initialize();
+        const profileUrl = this.buildProfileUrl(bizId);
+        const collected: Article[] = [];
+
+        await this.page!.goto(profileUrl, { waitUntil: 'networkidle2', timeout: 30000 });
+        if (await this.detectAntiScraping()) return collected;
+
+        await this.autoScroll(this.page!);
+        const items = await this.page!.evaluate(() => {
+            const results: any[] = [];
+            const selectors = [
+                '.weui-media-box',
+                '.album__list-item',
+                '.appmsgext__item',
+                'div[class*=\"msg\"]',
+                'li[class*=\"msg\"]',
+                '[data-type=\"article\"]',
+                'a[href*=\"mp.weixin.qq.com/s\"]'
+            ];
+            const nodes = new Set<Element>();
+            selectors.forEach(sel => document.querySelectorAll(sel).forEach(el => nodes.add(el)));
+
+            nodes.forEach((node: any) => {
+                const linkEl = node.querySelector?.('a[href*=\"mp.weixin.qq.com/s\"], a[href*=\"/s/\"]') || (node.tagName === 'A' ? node : null);
+                const href = linkEl?.href || linkEl?.getAttribute?.('data-url') || '';
+                const title = node.querySelector?.('.weui-media-box__title, .weui_media_title, [class*=\"title\"], h3, h4')?.textContent?.trim()
+                    || linkEl?.textContent?.trim()
+                    || node.textContent?.trim();
+                const date = node.querySelector?.('.weui-media-box__info__meta, [class*=\"date\"], [class*=\"time\"]')?.textContent?.trim() || '';
+                const img = node.querySelector?.('img')?.getAttribute('data-src') || node.querySelector?.('img')?.src || '';
+                if (href && title && title.length > 2) {
+                    results.push({ title, url: href.split('#')[0], date, cover: img });
+                }
+            });
+            return results;
+        });
+
+        for (const it of items) {
+            collected.push({
+                id: 'profile_' + Math.random().toString(36).slice(2),
+                title: it.title,
+                url: it.url,
+                author: authorName,
+                publishDate: it.date || '',
+                coverImage: it.cover || ''
+            });
+        }
+        return collected.slice(0, this.options.maxArticles);
+    }
+
+    private async autoScroll(page: Page) {
+        const maxRounds = 120;
+        let lastHeight = await page.evaluate(() => document.body.scrollHeight);
+        let stableRounds = 0;
+        let lastCount = await page.evaluate(() => document.querySelectorAll('a[href*="mp.weixin.qq.com/s"]').length);
+
+        for (let i = 0; i < maxRounds; i++) {
+            await page.evaluate(() => {
+                try { (window as any).wx?.loadMore?.(); } catch { }
+                try { (window as any).loadMore?.(); } catch { }
+                window.scrollTo(0, document.body.scrollHeight);
+            });
+            await this.randomizedDelay(900 + Math.random() * 400, 0.3);
+            try { await page.waitForNetworkIdle({ idleTime: 800, timeout: 6000 }); } catch { }
+
+            const { height, count } = await page.evaluate(() => ({
+                height: document.body.scrollHeight,
+                count: document.querySelectorAll('a[href*="mp.weixin.qq.com/s"]').length
+            }));
+
+            const noNewHeight = height === lastHeight;
+            const noNewCount = count === lastCount;
+            if (noNewHeight && noNewCount) {
+                stableRounds += 1;
+                if (stableRounds >= 5) break;
+            } else {
+                stableRounds = 0;
+            }
+            lastHeight = height;
+            lastCount = count;
+        }
+    }
+
+    // ------------------------ 辅助工具 ------------------------
+
+    private async collectAlbumArticles(authorName: string, seen: Set<string>): Promise<Article[]> {
+        if (!this.page) return [];
+        const results: Article[] = [];
+        const albums = await this.page.evaluate(() => {
+            const list: string[] = [];
+            document.querySelectorAll('a[href*="appmsg_album"], .js_album_item').forEach((a: any) => {
+                const link = a.href || a.getAttribute('data-url');
+                if (link) list.push(link);
+            });
+            return Array.from(new Set(list));
+        });
+
+        for (const albumUrl of albums) {
+            try {
+                await this.page!.goto(albumUrl, { waitUntil: 'networkidle2', timeout: 20000 });
+                await this.autoScroll(this.page!);
+                const albumArticles = await this.page!.evaluate(() => {
+                    const items: any[] = [];
+                    document.querySelectorAll('.album__item, .album_item, a[data-msgid]').forEach((item: any) => {
+                        const title = item.querySelector('.album__item-title, .album_item_title')?.textContent?.trim() || item.textContent?.trim();
+                        const url = item.getAttribute('data-url') || item.href;
+                        if (title && url) items.push({ title, url });
+                    });
+                    return items;
+                });
+                for (const it of albumArticles) {
+                    const n = this.normalizeUrl(it.url);
+                    if (!seen.has(n)) {
+                        seen.add(n);
+                        results.push({
+                            id: 'album_' + Math.random().toString(36).slice(2),
+                            title: it.title,
+                            url: it.url,
+                            author: authorName,
+                            publishDate: '',
+                            coverImage: ''
+                        });
+                    }
+                }
+            } catch { /* ignore album failure */ }
+        }
+        return results;
+    }
+
+    private async extractArticleLinksFromPage(): Promise<Article[]> {
+        return await this.page!.evaluate(() => {
+            const results: any[] = [];
+            document.querySelectorAll('a[href*="mp.weixin.qq.com/s"]').forEach((l: any) => {
+                const href = l.href;
+                if (href && l.textContent && l.textContent.trim().length > 5) {
+                    results.push({
+                        id: 'page_' + Math.random().toString(36).slice(2),
+                        title: l.textContent.trim(),
+                        url: href.split('#')[0],
+                        author: '', publishDate: '', coverImage: ''
+                    });
+                }
+            });
+            return results;
+        });
+    }
+
+    private async detectAntiScraping(): Promise<boolean> {
+        try {
+            const text = await this.page!.evaluate(() => document.body?.innerText || '');
+            return /验证码|访问过于频繁|操作过于频繁|请在微信客户端打开链接|验证/.test(text);
+        } catch {
+            return false;
+        }
+    }
+
+    private async handleRateLimit(retryCount: number): Promise<void> {
+        const delays = [8000, 18000, 30000, 45000, 60000];
+        const wait = delays[Math.min(retryCount, delays.length - 1)];
+        await this.randomizedDelay(wait, 0.25);
+    }
+
+    private async randomizedDelay(baseMs: number, jitterRatio: number): Promise<void> {
+        const jitter = baseMs * jitterRatio;
+        const ms = Math.max(0, baseMs + (Math.random() * 2 - 1) * jitter);
+        await new Promise(r => setTimeout(r, ms));
+    }
+
+
+    private async fetchJsonViaPage(url: string, cookies?: Record<string, string>): Promise<string | null> {
+        if (!this.page) return null;
+        try {
+            const cookieHeader = cookies ? Object.entries(cookies).map(([k, v]) => `${k}=${v}`).join('; ') : '';
+            return await this.page.evaluate(async (u, ck) => {
+                const res = await fetch(u, {
+                    credentials: 'include',
+                    headers: {
+                        'User-Agent': navigator.userAgent,
+                        'Referer': location.href,
+                        ...(ck ? { 'Cookie': ck } : {})
+                    }
+                });
+                return await res.text();
+            }, url, cookieHeader);
+        } catch {
+            return null;
+        }
+    }
+
+    private safeJsonParse<T>(text: string): T | null {
+        try {
+            return JSON.parse(text) as T;
+        } catch {
+            return null;
+        }
+    }
+
+    private isRateLimited(data: WeChatAPIResponse): boolean {
+        if (data.ret && data.ret !== 0) return true;
+        if (data.errmsg && /频繁|过于频繁/.test(data.errmsg)) return true;
+        return false;
+    }
+
+    private generateArticleId(url: string): string {
+        try {
+            const u = new URL(url);
+            if (u.pathname === '/s') {
+                const mid = u.searchParams.get('mid');
+                const idx = u.searchParams.get('idx');
+                if (mid && idx) return `${mid}_${idx}`;
+            }
+            const match = u.pathname.match(/\/s\/([^?#]+)/);
+            return match ? match[1] : 'art_' + Date.now();
+        } catch {
+            const match = url.match(/\/s\/([^?#]+)/);
+            return match ? match[1] : 'art_' + Date.now();
+        }
+    }
+
+    private normalizeUrl(url: string): string {
+        const cleaned = url.replace(/\\\//g, '/').replace(/&amp;/g, '&');
+        try {
+            const u = new URL(cleaned);
+            if (u.pathname === '/s') {
+                const keep = ['__biz', 'mid', 'idx', 'sn'];
+                const params = new URLSearchParams();
+                keep.forEach(k => {
+                    const v = u.searchParams.get(k);
+                    if (v) params.set(k, v);
+                });
+                const qs = params.toString();
+                return qs ? `https://mp.weixin.qq.com/s?${qs}` : `${u.origin}${u.pathname}`;
+            }
+            const match = u.pathname.match(/\/s\/([^?#]+)/);
+            return match ? `https://mp.weixin.qq.com/s/${match[1]}` : `${u.origin}${u.pathname}`;
+        } catch {
+            const match = cleaned.match(/\/s\/([^?#]+)/);
+            return match ? `https://mp.weixin.qq.com/s/${match[1]}` : cleaned.split('?')[0];
+        }
+    }
+
+    private extractBizId(url: string): string | null {
+        try {
+            const u = new URL(url);
+            return u.searchParams.get('__biz');
+        } catch {
+            return null;
+        }
+    }
+    /** 更稳健的 __biz 提取：URL > 当前页 URL > 页面脚本/链接 */
+    private async extractAccountBiz(initialUrl: string): Promise<string | null> {
+        // 1) 直接从传入链接
+        const direct = this.extractBizId(initialUrl);
+        if (direct) return direct;
+
+        if (!this.page) return null;
+
+        // 2) 当前页 URL
+        try {
+            const current = this.page.url();
+            const fromUrl = this.extractBizId(current);
+            if (fromUrl) return fromUrl;
+        } catch { /* ignore */ }
+
+        // 3) 页面脚本 / 链接
+        try {
+            const biz = await this.page.evaluate(() => {
+                const html = document.documentElement.outerHTML;
+                const pick = (re: RegExp, source: string) => {
+                    const m = source.match(re);
+                    return m ? decodeURIComponent(m[1]) : '';
+                };
+                // Inline variables
+                const inline = (window as any).__biz || (window as any).biz || '';
+                if (inline) return inline;
+
+                // script contents
+                const scripts = Array.from(document.querySelectorAll('script'));
+                for (const s of scripts) {
+                    const text = s.textContent || '';
+                    const m = text.match(/__biz\\s*[=:]\\s*['"]([^'"]+)['"]/);
+                    if (m) return decodeURIComponent(m[1]);
+                }
+
+                // links
+                const anchors = Array.from(document.querySelectorAll('a[href*=\"__biz\"], a[href*=\"profile_ext\"]'));
+                for (const a of anchors) {
+                    const href = a.getAttribute('href') || '';
+                    const m = href.match(/__biz=([^&#]+)/);
+                    if (m) return decodeURIComponent(m[1]);
+                }
+
+                // regex fallback on HTML
+                return pick(/__biz=([^&\"']+)/, html) || '';
+            });
+            return biz || null;
+        } catch {
+            return null;
+        }
+    }
+
+    private async extractBizIdFromPage(): Promise<string | null> {
+        try {
+            const html = await this.page!.content();
+            const match = html.match(/__biz=([^&\\"']+)/);
+            return match ? match[1] : null;
+        } catch {
+            return null;
+        }
+    }
+
+    private buildProfileUrl(bizId: string): string {
+        return `https://mp.weixin.qq.com/mp/profile_ext?action=home&__biz=${bizId}#wechat_redirect`;
+    }
+
+    private formatDate(epochSeconds: number): string {
+        try {
+            return new Date(epochSeconds * 1000).toISOString().split('T')[0];
+        } catch {
+            return '';
+        }
+    }
+
+    private async extractTokensFromProfile(): Promise<{ appmsg_token: string; pass_ticket: string; uin: string; key: string; }> {
+        if (!this.page) return { appmsg_token: '', pass_ticket: '', uin: '', key: '' };
+        return this.page.evaluate(() => {
+            const html = document.documentElement.outerHTML;
+            const pick = (re: RegExp) => {
+                const m = html.match(re);
+                return m ? m[1] : '';
+            };
+            const urlParams = new URL(location.href).searchParams;
+            return {
+                appmsg_token: (window as any).appmsg_token || pick(/appmsg_token\\s*=\\s*\"?(\\d+)\"?/),
+                pass_ticket: urlParams.get('pass_ticket') || pick(/pass_ticket=([\\w\\-]+)/),
+                uin: (window as any).uin || urlParams.get('uin') || pick(/uin=([\\w]+)/),
+                key: (window as any).key || urlParams.get('key') || pick(/key=([\\w]+)/),
+            };
+        });
+    }
+
+    private async extractApiContext(fallbackBiz: string): Promise<ApiContext> {
+        if (!this.page) return { biz: fallbackBiz, appmsg_token: '', pass_ticket: '', uin: '', key: '', wxtoken: '', cookies: {} };
+        const tokens = await this.page.evaluate(() => {
+            const html = document.documentElement.outerHTML;
+            const cookies = document.cookie;
+            const pick = (re: RegExp, source: string) => {
+                const m = source.match(re);
+                return m ? m[1] : '';
+            };
+            const urlParams = new URL(location.href).searchParams;
+            const bizFromUrl = urlParams.get('__biz') || pick(/__biz=([^&"']+)/, html) || (window as any).__biz || '';
+            return {
+                biz: bizFromUrl,
+                appmsg_token: (window as any).appmsg_token || pick(/appmsg_token\\s*[:=]\\s*['"]?(\\d+)/, html),
+                pass_ticket: urlParams.get('pass_ticket') || pick(/pass_ticket=([^;]+)/, cookies) || pick(/pass_ticket=([^&"']+)/, html),
+                uin: (window as any).uin || urlParams.get('uin') || pick(/uin=([^;]+)/, cookies) || pick(/uin=([^&"']+)/, html),
+                key: (window as any).key || urlParams.get('key') || pick(/key=([^;]+)/, cookies) || pick(/key=([^&"']+)/, html),
+                wxtoken: (window as any).wxtoken || pick(/wxtoken=([^;]+)/, cookies) || pick(/wxtoken=([^&"']+)/, html),
+                cookieHeader: cookies
+            };
+        });
+        const cookieMap = await this.dumpCookies();
+        return {
+            biz: tokens.biz || fallbackBiz,
+            appmsg_token: tokens.appmsg_token,
+            pass_ticket: tokens.pass_ticket,
+            uin: tokens.uin,
+            key: tokens.key,
+            wxtoken: tokens.wxtoken,
+            cookies: cookieMap,
+        };
+    }
+
+    private async dumpCookies(): Promise<Record<string, string>> {
+        if (!this.page) return {};
+        const cookies = await this.page.cookies();
+        return Object.fromEntries(cookies.map(c => [c.name, c.value]));
+    }
+}

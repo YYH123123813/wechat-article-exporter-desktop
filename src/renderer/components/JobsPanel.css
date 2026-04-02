@@ -1,0 +1,16 @@
+.job-item {
+    display: block;
+    background: #f9f9f9;
+    border-radius: 8px;
+    padding: 12px;
+    margin-bottom: 12px;
+    border: 1px solid #eee;
+}
+
+.job-item .ant-progress-bg {
+    height: 6px !important;
+}
+
+.job-item .ant-typography-danger {
+    color: #ff4d4f;
+}
